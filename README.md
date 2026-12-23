@@ -170,7 +170,7 @@ The **website is not discontinued**. Embedded work lives only under [`firmware/`
 | Audio | MAX98357A I2S + 3W 8Ω mono |
 | TTS | Gravity UART (cheaper alternatives documented in firmware README) |
 | Keypad | Number pad matrix + 2nd layer |
-| Power | 2000mAh LiPo PH2.0 + TP4056; skip Mini560 buck for LiPo→5V |
+| Power | Single-18650 Battery Shield V3 (built-in charger and 5V boost); wiring in `firmware/README.md` |
 
 ```bash
 # Host math tests (no IDF / no hardware)

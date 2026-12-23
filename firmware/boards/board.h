@@ -1,13 +1,17 @@
 /*
- * board.h — Pin map placeholders for prototype hardware.
- * Fill these to match your wiring before flashing drivers.
+ * board.h — Pin map for prototype hardware.
+ * Must match your wiring. Full wire-by-wire table: ../README.md ("Wiring").
  *
  * Locked BOM (see root README):
  *   - ST7789V 240x320 SPI TFT (landscape → 320x240)
  *   - MAX98357A I2S amp + 3W 8Ω mono speaker
  *   - DFRobot Gravity TTS (UART)
  *   - 4x4 / 3x4 number-pad matrix + optional discrete buttons
- *   - 2000mAh LiPo PH2.0 + TP4056 (no Mini560 buck)
+ *   - Single-18650 "Battery Shield V3" (5V pads → ESP32 5V pin and amp VIN)
+ *
+ * Pins to avoid on ESP32-S3: 0/45/46 (boot strapping), 19/20 (native USB),
+ * 26-32 (flash), 35-37 (octal PSRAM modules), 43/44 (UART0: USB flashing and log).
+ * GPIO38 (Mute) also drives the RGB LED on DevKitC-1 v1.1; it still works as a button.
  */
 #pragma once
 
@@ -35,13 +39,17 @@ extern "C" {
 #define BOARD_I2S_BCLK         GPIO_NUM_17
 #define BOARD_I2S_LRCLK        GPIO_NUM_18
 #define BOARD_I2S_DOUT         GPIO_NUM_16
-#define BOARD_I2S_SAMPLE_RATE  22050
+/* MAX98357A accepts only 8/16/32/44.1/48/88.2/96 kHz; 22.05 kHz is NOT supported. */
+#define BOARD_I2S_SAMPLE_RATE  44100
 
 /* ---------- Gravity TTS UART ---------- */
 #define BOARD_TTS_UART_NUM     1  /* UART_NUM_1 */
-#define BOARD_TTS_TX_PIN       GPIO_NUM_43
-#define BOARD_TTS_RX_PIN       GPIO_NUM_44
+/* Not 43/44: those are UART0, shared with the dev board's USB-serial chip and boot log. */
+#define BOARD_TTS_TX_PIN       GPIO_NUM_41  /* ESP32 out → module C/R (its RX) */
+#define BOARD_TTS_RX_PIN       GPIO_NUM_42  /* ESP32 in  ← module D/T (its TX) */
 #define BOARD_TTS_BAUD         115200
+/* Text-encoding byte in the speak frame: 0x04 for DFR0760 V2.0, 0x00 for V1.0. */
+#define BOARD_TTS_TEXT_ENCODING 0x04
 
 /* ---------- 4x4 number pad (rows driven, cols read) ---------- */
 #define BOARD_KP_ROWS          4

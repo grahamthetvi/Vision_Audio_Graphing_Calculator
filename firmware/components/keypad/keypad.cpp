@@ -28,7 +28,8 @@ static bool s_prev_trace = false, s_prev_hear = false, s_prev_mute = false, s_pr
 esp_err_t keypad_init(void) {
     for (int r = 0; r < BOARD_KP_ROWS; ++r) {
         gpio_config_t cfg = {};
-        cfg.mode = GPIO_MODE_OUTPUT;
+        // Open-drain: idle rows float, so pressing two keys in a column can't short two outputs.
+        cfg.mode = GPIO_MODE_OUTPUT_OD;
         cfg.pin_bit_mask = 1ULL << s_rows[r];
         gpio_config(&cfg);
         gpio_set_level(s_rows[r], 1);

@@ -61,6 +61,7 @@ static void audio_task(void *arg) {
 esp_err_t audio_init(void) {
     build_lut();
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true; // send silence when idle, else DMA repeats the last buffer forever
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx, nullptr));
 
     i2s_std_config_t std_cfg = {

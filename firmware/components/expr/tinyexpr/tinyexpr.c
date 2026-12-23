@@ -28,7 +28,7 @@
 /* Exponentiation associativity:
 For a^b^c = (a^b)^c and -a^b = (-a)^b do nothing.
 For a^b^c = a^(b^c) and -a^b = -(a^b) uncomment the next line.*/
-/* #define TE_POW_FROM_RIGHT */
+#define TE_POW_FROM_RIGHT /* -x^2 is -(x^2), as on the website and standard calculators */
 
 /* Logarithms
 For log = base 10 log do nothing

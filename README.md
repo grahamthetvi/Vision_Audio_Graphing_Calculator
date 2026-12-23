@@ -120,14 +120,14 @@ The calculator provides textual information to the user through spoken audio. To
 ### The Speech Manager Workflow
 1. **Clean Input Delivery:** The core logic must never send rich markdown or complex symbols. Only clean, sanitized alphanumeric text strings are permitted.
 2. **Text Sanitization:** The manager replaces mathematical shorthands with fully spoken words (e.g., translating `sin` to `"sine"`, `NaN` to `"undefined"`, and `-` to `"negative"`).
-3. **Hardware Mapping:** While the web utilizes the browser's `window.speechSynthesis` API, the ESP32-S3 will map this class to send commands over UART or I2C to a physical **DFRobot Gravity Speech Synthesis Module**.
+3. **Hardware Mapping:** While the web utilizes the browser's `window.speechSynthesis` API, the ESP32-S3 maps this class to **PicoTTS**, a speech engine running on the chip itself and played through the I2S amplifier.
 
 ```mermaid
 sequenceDiagram
     participant Core as Core Logic
     participant SM as SpeechManager (Wrapper)
     participant WebTTS as Web Speech API (Web)
-    participant Gravity as DFRobot Gravity Module (ESP32)
+    participant Pico as PicoTTS engine (ESP32)
 
     Core->>SM: speak("y1 = sin(x)")
     Note over SM: Translates string to:<br/>"Y 1 equals sine of X"
@@ -138,8 +138,8 @@ sequenceDiagram
     end
     
     rect rgb(40, 30, 30)
-        Note over SM, Gravity: ESP32 Hardware Flow
-        SM->>Gravity: UART Transmit: [0xFD, 0x00, 0x14, 0x01, "Y 1 equals sine of X"]
+        Note over SM, Pico: ESP32 Hardware Flow
+        SM->>Pico: speech_speak("Y 1 equals sine of X")
     end
 ```
 
@@ -168,8 +168,8 @@ The **website is not discontinued**. Embedded work lives only under [`firmware/`
 |---|---|
 | Display | ST7789V 240×320 SPI (landscape 320×240) |
 | Audio | MAX98357A I2S + 3W 8Ω mono |
-| TTS | Gravity UART (cheaper alternatives documented in firmware README) |
-| Keypad | Number pad matrix + 2nd layer |
+| TTS | Built in (PicoTTS, needs a board with PSRAM); no speech module |
+| Keypad | 19-key USB number pad; Num Lock is the "2nd" key (commands in `firmware/README.md`) |
 | Power | Single-18650 Battery Shield V3 (built-in charger and 5V boost); wiring in `firmware/README.md` |
 
 ```bash

@@ -1,8 +1,13 @@
+/*
+ * Calculator behaviour on a 19-key USB number pad. Every press is spoken.
+ * Key commands are listed in firmware/README.md; keep the two in step.
+ */
 #include "ui.h"
 
 #include "audio_i2s.h"
 #include "calc_engine.h"
 #include "display.h"
+#include "equation_editor.h"
 #include "expr_adapter.h"
 #include "graph_engine.h"
 #include "keypad.h"
@@ -11,6 +16,7 @@
 #include "../../boards/board.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -35,29 +41,43 @@ static bool s_cursor_ok = false;
 
 ui_mode_t ui_get_mode(void) { return s_mode; }
 
-static void recompile_and_draw(void) {
-    char err[64];
-    if (s_compiled) {
-        expr_free(s_compiled);
-        s_compiled = nullptr;
-    }
-    s_compiled = expr_compile(s_expr, err, sizeof(err));
-    if (!s_compiled) {
-        speech_speak(err[0] ? err : "expression error", true);
-        display_draw_graph(&s_win, nullptr, 0, 0, 0, false);
-        return;
-    }
-    graph_sample_y(&s_win, s_compiled, s_angle, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT,
-                   s_samples, BOARD_CURVE_SAMPLES);
-    s_cursor_y = calc_evaluate_at(s_compiled, s_cursor_x, s_angle);
-    s_cursor_ok = std::isfinite(s_cursor_y);
-    display_draw_graph(&s_win, s_samples, BOARD_CURVE_SAMPLES,
+static void say(const char *text) { speech_speak(text, true); }
+
+static void redraw(void) {
+    display_draw_graph(&s_win, s_compiled ? s_samples : nullptr, s_compiled ? BOARD_CURVE_SAMPLES : 0,
                        s_cursor_x, s_cursor_y, s_cursor_ok);
 }
 
+static void update_cursor(void) {
+    s_cursor_y = s_compiled ? calc_evaluate_at(s_compiled, s_cursor_x, s_angle) : NAN;
+    s_cursor_ok = std::isfinite(s_cursor_y);
+}
+
+static void resample_and_draw(void) {
+    if (s_compiled) {
+        graph_sample_y(&s_win, s_compiled, s_angle, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT,
+                       s_samples, BOARD_CURVE_SAMPLES);
+    }
+    update_cursor();
+    redraw();
+}
+
+/* Compile the typed equation. On error the previous graph stays. */
+static bool compile_equation(void) {
+    char full[BOARD_EXPR_MAX_LEN * 2];
+    char err[64];
+    if (!eq_finalize(s_expr, full, sizeof(full))) return false;
+    expr_handle_t *compiled = expr_compile(full, err, sizeof(err));
+    if (!compiled) return false;
+    expr_free(s_compiled);
+    s_compiled = compiled;
+    resample_and_draw();
+    return true;
+}
+
 static void update_trace_audio(void) {
-    if (!s_compiled || !s_cursor_ok) {
-        audio_set_muted(true);
+    if (!s_cursor_ok) {
+        audio_update_tone(NAN, 0, false);
         return;
     }
     const float freq = (float)sonify_map_y_to_freq(s_cursor_y, s_win.y_min, s_win.y_max);
@@ -65,160 +85,245 @@ static void update_trace_audio(void) {
     audio_update_tone(freq, pan, s_cursor_y < 0.0);
 }
 
+/* Two decimals without trailing zeros, so 3.50 is spoken "3.5" and -0.00 is "0". */
+static void format_number(double v, char *out, size_t cap) {
+    if (std::fabs(v) < 0.005) v = 0.0;
+    std::snprintf(out, cap, "%.2f", v);
+    char *end = out + std::strlen(out) - 1;
+    while (*end == '0') *end-- = '\0';
+    if (*end == '.') *end = '\0';
+}
+
 static void announce_cursor(void) {
-    char buf[96];
-    if (!s_cursor_ok) {
-        std::snprintf(buf, sizeof(buf), "X equals %.2f, Y undefined", s_cursor_x);
+    char x[32], y[340], msg[400];
+    format_number(s_cursor_x, x, sizeof(x));
+    if (s_cursor_ok) {
+        format_number(s_cursor_y, y, sizeof(y));
+        std::snprintf(msg, sizeof(msg), "X equals %s, Y equals %s", x, y);
     } else {
-        std::snprintf(buf, sizeof(buf), "X equals %.2f, Y equals %.2f", s_cursor_x, s_cursor_y);
+        std::snprintf(msg, sizeof(msg), "X equals %s, Y undefined", x);
     }
-    speech_speak(buf, true);
+    say(msg);
 }
 
-static void append_expr_char(char ch) {
-    const size_t n = std::strlen(s_expr);
-    if (n + 1 >= sizeof(s_expr)) return;
-    s_expr[n] = ch;
-    s_expr[n + 1] = '\0';
+static void announce_equation(void) {
+    char msg[BOARD_EXPR_MAX_LEN + 32];
+    if (s_expr[0]) std::snprintf(msg, sizeof(msg), "Y 1 equals %s", s_expr);
+    else std::snprintf(msg, sizeof(msg), "Y 1 is empty");
+    say(msg);
 }
 
-static void handle_digit(key_code_t code) {
-    if (code >= KEY_0 && code <= KEY_9) {
-        append_expr_char((char)('0' + (code - KEY_0)));
-    }
-}
-
-static void hear_graph_sweep(void) {
-    if (!s_compiled) return;
-    speech_speak("Hearing graph", true);
-    audio_start();
-    const int frames = 150;
-    for (int i = 0; i <= frames; ++i) {
-        const double t = (double)i / (double)frames;
-        s_cursor_x = s_win.x_min + t * (s_win.x_max - s_win.x_min);
-        s_cursor_y = calc_evaluate_at(s_compiled, s_cursor_x, s_angle);
-        s_cursor_ok = std::isfinite(s_cursor_y);
+static void set_mode(ui_mode_t mode) {
+    s_mode = mode;
+    if (mode == UI_MODE_TRACE) {
         update_trace_audio();
-        /* Partial preference: still redraw for MVP visibility */
-        display_draw_graph(&s_win, s_samples, BOARD_CURVE_SAMPLES,
-                           s_cursor_x, s_cursor_y, s_cursor_ok);
-        vTaskDelay(pdMS_TO_TICKS(2500 / frames));
-    }
-    audio_stop();
-    speech_speak("End of graph", true);
-}
-
-static void on_key(key_code_t raw) {
-    key_code_t code = keypad_apply_second(raw, s_second);
-    if (code == KEY_2ND) {
-        s_second = !s_second;
-        speech_speak(s_second ? "second" : "second off", true);
-        return;
-    }
-
-    if (code == KEY_MUTE) {
-        s_muted = !s_muted;
-        speech_set_muted(s_muted);
-        audio_set_muted(s_muted);
-        speech_speak(s_muted ? "muted" : "unmuted", true);
-        return;
-    }
-
-    if (code == KEY_MODE) {
-        s_mode = (ui_mode_t)((s_mode + 1) % 4);
-        const char *names[] = {"graph", "equation", "trace", "window"};
-        speech_speak(names[s_mode], true);
-        if (s_mode == UI_MODE_TRACE) {
-            audio_start();
-            update_trace_audio();
-        } else {
-            audio_stop();
-        }
-        return;
-    }
-
-    if (code == KEY_HEAR) {
-        hear_graph_sweep();
-        return;
-    }
-
-    if (code == KEY_TRACE) {
-        s_mode = UI_MODE_TRACE;
         audio_start();
+    } else {
+        audio_stop();
+    }
+}
+
+static void enter_equation_mode(void) {
+    set_mode(UI_MODE_EQUATION);
+    char msg[BOARD_EXPR_MAX_LEN + 32];
+    std::snprintf(msg, sizeof(msg), "Equation entry. %s", s_expr[0] ? s_expr : "Empty");
+    say(msg);
+}
+
+/* Sweep the graph left to right as sound. Any key stops it. */
+static void hear_graph(void) {
+    if (!s_compiled) return;
+    const double old_x = s_cursor_x;
+    say("Hearing graph");
+    speech_wait(4000);
+
+    s_cursor_x = s_win.x_min;
+    update_cursor();
+    update_trace_audio();
+    audio_start();
+    const int64_t kSweepUs = 2500000;
+    const int64_t start = esp_timer_get_time();
+    bool stopped = false;
+    key_code_t key;
+    for (int64_t t = 0; t < kSweepUs && !stopped; t = esp_timer_get_time() - start) {
+        s_cursor_x = s_win.x_min + (s_win.x_max - s_win.x_min) * (double)t / (double)kSweepUs;
+        update_cursor();
         update_trace_audio();
-        announce_cursor();
-        return;
+        redraw();
+        vTaskDelay(pdMS_TO_TICKS(10));
+        stopped = keypad_poll(&key);
     }
+    s_cursor_x = old_x;
+    update_cursor();
+    redraw();
+    set_mode(s_mode);
+    say(stopped ? "Stopped" : "End of graph");
+}
 
-    if (s_mode == UI_MODE_EQUATION) {
-        if (code == KEY_ENTER) {
-            recompile_and_draw();
-            char msg[160];
-            std::snprintf(msg, sizeof(msg), "Y 1 equals %s", s_expr);
-            speech_speak(msg, true);
-            s_mode = UI_MODE_GRAPH;
-            s_second = false;
-            return;
-        }
-        if (code == KEY_BACKSPACE) {
-            size_t n = std::strlen(s_expr);
-            if (n > 0) s_expr[n - 1] = '\0';
-            return;
-        }
-        if (code == KEY_DOT) { append_expr_char('.'); return; }
-        if (s_second) {
-            /* 2nd+digit inserts common tokens */
-            if (code == KEY_7) { std::strncat(s_expr, "sin(x)", sizeof(s_expr) - std::strlen(s_expr) - 1); s_second = false; return; }
-            if (code == KEY_8) { std::strncat(s_expr, "cos(x)", sizeof(s_expr) - std::strlen(s_expr) - 1); s_second = false; return; }
-            if (code == KEY_9) { std::strncat(s_expr, "tan(x)", sizeof(s_expr) - std::strlen(s_expr) - 1); s_second = false; return; }
-            if (code == KEY_4) { append_expr_char('x'); s_second = false; return; }
-            if (code == KEY_5) { append_expr_char('^'); s_second = false; return; }
-            if (code == KEY_6) { append_expr_char('('); s_second = false; return; }
-            if (code == KEY_1) { append_expr_char(')'); s_second = false; return; }
-            if (code == KEY_2) { append_expr_char('+'); s_second = false; return; }
-            if (code == KEY_3) { append_expr_char('-'); s_second = false; return; }
-        }
-        handle_digit(code);
-        return;
+static void insert_token(const char *token, const char *spoken) {
+    if (eq_append(s_expr, sizeof(s_expr), token)) say(spoken);
+    else say("Equation is full");
+}
+
+static void move_cursor(double x) {
+    if (x < s_win.x_min) x = s_win.x_min;
+    if (x > s_win.x_max) x = s_win.x_max;
+    s_cursor_x = x;
+    update_cursor();
+    if (s_compiled && sonify_check_critical(s_cursor_x, s_compiled, s_angle).type != CRIT_NONE) {
+        audio_play_click();
     }
+    redraw();
+    if (s_mode == UI_MODE_TRACE) update_trace_audio();
+    announce_cursor();
+}
 
-    if (s_mode == UI_MODE_TRACE || s_mode == UI_MODE_GRAPH) {
-        const double step = (s_win.x_max - s_win.x_min) / 40.0;
-        if (code == KEY_LEFT || code == KEY_4) s_cursor_x -= step;
-        if (code == KEY_RIGHT || code == KEY_6) s_cursor_x += step;
-        if (s_cursor_x < s_win.x_min) s_cursor_x = s_win.x_min;
-        if (s_cursor_x > s_win.x_max) s_cursor_x = s_win.x_max;
-        if (s_compiled) {
-            s_cursor_y = calc_evaluate_at(s_compiled, s_cursor_x, s_angle);
-            s_cursor_ok = std::isfinite(s_cursor_y);
-            const crit_point_t crit = sonify_check_critical(s_cursor_x, s_compiled, s_angle);
-            if (crit.type == CRIT_MAXIMUM) audio_play_click();
-            if (crit.type == CRIT_MINIMUM) audio_play_click();
-            if (crit.type == CRIT_ROOT) audio_play_click();
-        }
-        display_draw_graph(&s_win, s_samples, BOARD_CURVE_SAMPLES,
-                           s_cursor_x, s_cursor_y, s_cursor_ok);
-        if (s_mode == UI_MODE_TRACE) {
-            update_trace_audio();
+/* scale < 1 zooms in, > 1 zooms out, centred on the current view. */
+static void zoom(double scale, const char *spoken) {
+    const double cx = (s_win.x_min + s_win.x_max) / 2, hx = (s_win.x_max - s_win.x_min) / 2 * scale;
+    const double cy = (s_win.y_min + s_win.y_max) / 2, hy = (s_win.y_max - s_win.y_min) / 2 * scale;
+    if (hx < 0.01 || hx > 1e6) { say("Zoom limit"); return; }
+    graph_window_init(&s_win, cx - hx, cx + hx, cy - hy, cy + hy, hx / 10, hy / 10);
+    if (s_cursor_x < s_win.x_min) s_cursor_x = s_win.x_min;
+    if (s_cursor_x > s_win.x_max) s_cursor_x = s_win.x_max;
+    resample_and_draw();
+    if (s_mode == UI_MODE_TRACE) update_trace_audio();
+    char lo[32], hi[32], msg[128];
+    format_number(s_win.x_min, lo, sizeof(lo));
+    format_number(s_win.x_max, hi, sizeof(hi));
+    std::snprintf(msg, sizeof(msg), "%s. X from %s to %s", spoken, lo, hi);
+    say(msg);
+}
+
+static void change_volume(int delta) {
+    char msg[32];
+    std::snprintf(msg, sizeof(msg), "Volume %d", audio_change_volume(delta));
+    say(msg);
+}
+
+/* Commands that work everywhere: 2nd, then the key. False if not one of them. */
+static bool on_second_command(key_code_t key) {
+    switch (key) {
+        case KEY_1:
+            set_mode(UI_MODE_TRACE);
             announce_cursor();
-        }
-        if (code == KEY_ENTER) {
-            s_mode = UI_MODE_EQUATION;
-            speech_speak("equation entry", true);
-        }
-        if (code == KEY_A && s_second) {
+            return true;
+        case KEY_2: hear_graph(); return true;
+        case KEY_3:
+            s_muted = !s_muted;
+            audio_set_muted(s_muted);
+            speech_set_muted(false); /* so the change itself is always spoken */
+            say(s_muted ? "Muted" : "Sound on");
+            speech_set_muted(s_muted);
+            return true;
+        case KEY_0:
             s_angle = (s_angle == ANGLE_RAD) ? ANGLE_DEG : ANGLE_RAD;
-            speech_speak(s_angle == ANGLE_DEG ? "degrees" : "radians", true);
-            recompile_and_draw();
-            s_second = false;
+            resample_and_draw();
+            if (s_mode == UI_MODE_TRACE) update_trace_audio();
+            say(s_angle == ANGLE_DEG ? "Degrees" : "Radians");
+            return true;
+        case KEY_DOT:
+            if (s_mode == UI_MODE_EQUATION) announce_equation();
+            else announce_cursor();
+            return true;
+        case KEY_PLUS: change_volume(1); return true;
+        case KEY_MINUS: change_volume(-1); return true;
+        case KEY_ENTER:
+            if (s_mode == UI_MODE_GRAPH) { enter_equation_mode(); return true; }
+            set_mode((ui_mode_t)((s_mode + 1) % UI_MODE_COUNT));
+            say(s_mode == UI_MODE_TRACE ? "Trace" : "Graph");
+            return true;
+        default: return false;
+    }
+}
+
+static void on_equation_key(key_code_t key, bool second) {
+    static const char *const kDigits[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    if (second) {
+        switch (key) {
+            case KEY_4: insert_token("(", "open paren"); return;
+            case KEY_5: insert_token("x", "x"); return;
+            case KEY_6: insert_token(")", "close paren"); return;
+            case KEY_7: insert_token("sin(", "sine, open paren"); return;
+            case KEY_8: insert_token("cos(", "cosine, open paren"); return;
+            case KEY_9: insert_token("tan(", "tangent, open paren"); return;
+            case KEY_MULTIPLY: insert_token("^", "to the power of"); return;
+            case KEY_DIVIDE: insert_token("sqrt(", "square root, open paren"); return;
+            case KEY_00: insert_token("pi", "pi"); return;
+            case KEY_BACKSPACE: s_expr[0] = '\0'; say("Cleared"); return;
+            default: return;
         }
     }
+    if (key >= KEY_0 && key <= KEY_9) {
+        insert_token(kDigits[key - KEY_0], kDigits[key - KEY_0]);
+        return;
+    }
+    switch (key) {
+        case KEY_00: insert_token("x", "x"); return;
+        case KEY_DOT: insert_token(".", "point"); return;
+        case KEY_PLUS: insert_token("+", "plus"); return;
+        case KEY_MINUS: insert_token("-", "minus"); return;
+        case KEY_MULTIPLY: insert_token("*", "times"); return;
+        case KEY_DIVIDE: insert_token("/", "divided by"); return;
+        case KEY_BACKSPACE: {
+            char removed[8], msg[24];
+            if (!eq_backspace(s_expr, removed, sizeof(removed))) { say("Empty"); return; }
+            std::snprintf(msg, sizeof(msg), "Deleted %s", std::strcmp(removed, "-") == 0 ? "minus" : removed);
+            say(msg);
+            return;
+        }
+        case KEY_ENTER:
+            if (!s_expr[0]) { say("Equation is empty"); return; }
+            if (!compile_equation()) { say("There is a mistake in the equation. Still editing."); return; }
+            set_mode(UI_MODE_GRAPH);
+            announce_equation();
+            return;
+        default: return;
+    }
+}
+
+static void on_graph_key(key_code_t key, bool second) {
+    if (second) { say("Only in equation entry"); return; }
+    const double step = (s_win.x_max - s_win.x_min) / 40.0;
+    switch (key) {
+        case KEY_4: move_cursor(s_cursor_x - step); return;
+        case KEY_6: move_cursor(s_cursor_x + step); return;
+        case KEY_7: move_cursor(s_win.x_min); return;
+        case KEY_1: move_cursor(s_win.x_max); return;
+        case KEY_5: announce_cursor(); return;
+        case KEY_PLUS: zoom(0.5, "Zoom in"); return;
+        case KEY_MINUS: zoom(2.0, "Zoom out"); return;
+        case KEY_ENTER: enter_equation_mode(); return;
+        case KEY_BACKSPACE:
+            graph_window_init(&s_win, -10, 10, -10, 10, 1, 1);
+            s_cursor_x = 0;
+            resample_and_draw();
+            if (s_mode == UI_MODE_TRACE) update_trace_audio();
+            say("Standard window");
+            return;
+        default: say("Not used here"); return;
+    }
+}
+
+static void on_key(key_code_t key) {
+    if (key == KEY_CONNECTED) { say("Number pad connected"); return; }
+    if (key == KEY_DISCONNECTED) { s_second = false; say("Number pad disconnected"); return; }
+    if (key == KEY_2ND) {
+        s_second = !s_second;
+        say(s_second ? "Second" : "Second off");
+        return;
+    }
+    const bool second = s_second;
+    s_second = false; /* applies to one key only */
+    if (second && on_second_command(key)) return;
+    if (s_mode == UI_MODE_EQUATION) on_equation_key(key, second);
+    else on_graph_key(key, second);
 }
 
 esp_err_t ui_init(void) {
     graph_window_init(&s_win, -10, 10, -10, 10, 1, 1);
-    recompile_and_draw();
-    speech_speak("Vision audio graphs ready. Numerical calculator. No CAS.", true);
+    compile_equation();
+    say("Vision audio graphs ready.");
     ESP_LOGI(TAG, "UI ready expr=%s", s_expr);
     return ESP_OK;
 }
@@ -226,10 +331,8 @@ esp_err_t ui_init(void) {
 void ui_task(void *arg) {
     (void)arg;
     while (true) {
-        key_event_t ev;
-        if (keypad_poll(&ev) && ev.pressed) {
-            on_key(ev.code);
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        key_code_t key;
+        while (keypad_poll(&key)) on_key(key);
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }

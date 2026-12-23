@@ -1,0 +1,2 @@
+# Extra settings for ESP32-S3 modules ending R2 (2 MB quad PSRAM)
+CONFIG_SPIRAM_MODE_QUAD=y

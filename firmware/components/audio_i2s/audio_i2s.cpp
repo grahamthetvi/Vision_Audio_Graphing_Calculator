@@ -2,30 +2,36 @@
 #include "../../boards/board.h"
 
 #include "driver/i2s_std.h"
+#include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
 #include <cmath>
-#include <cstring>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
 
 static const char *TAG = "audio_i2s";
 
+static constexpr int kBlock = 128;            /* 8 ms at 16 kHz */
+static constexpr float kToneGain = 0.3f;
+static constexpr float kDuckedToneGain = 0.06f; /* tone level under speech */
+static constexpr float kClickGain = 0.25f;
+static constexpr int kClickSamples = BOARD_I2S_SAMPLE_RATE / 40; /* 25 ms */
+static constexpr int kMaxVolume = 10;
+
 static i2s_chan_handle_t s_tx = nullptr;
-static TaskHandle_t s_task = nullptr;
-static volatile bool s_running = false;
+static StreamBufferHandle_t s_speech = nullptr;
+static volatile bool s_tone_on = false;
+static volatile bool s_tone_valid = false;
 static volatile bool s_muted = false;
+static volatile bool s_flush = false;
+static volatile bool s_speech_active = false;
 static volatile float s_freq = 440.0f;
-static volatile float s_gain = 0.0f;
-static volatile float s_target_gain = 0.3f;
+static volatile int s_volume = 6;
+static volatile int s_click_left = 0;
 
 static constexpr int kLutSize = 256;
 static int16_t s_sine[kLutSize];
-static uint32_t s_phase = 0;
 
 static void build_lut(void) {
     for (int i = 0; i < kLutSize; ++i) {
@@ -33,36 +39,60 @@ static void build_lut(void) {
     }
 }
 
+static inline int16_t osc(uint32_t *phase, float freq) {
+    const int16_t v = s_sine[(*phase >> 16) & (kLutSize - 1)];
+    *phase += (uint32_t)(freq / BOARD_I2S_SAMPLE_RATE * (float)(1u << 24));
+    return v;
+}
+
 static void audio_task(void *arg) {
     (void)arg;
-    int16_t buf[256];
-    const float sr = (float)BOARD_I2S_SAMPLE_RATE;
-    while (s_running) {
-        const float freq = s_freq;
-        const bool mute = s_muted || !std::isfinite(freq) || freq < 20.0f || freq > 4000.0f;
-        const float target = mute ? 0.0f : s_target_gain;
-        // Smooth gain toward target
-        float g = s_gain;
-        g += (target - g) * 0.08f;
-        s_gain = g;
+    static int16_t speech[kBlock];
+    static int16_t out[kBlock];
+    uint32_t tone_phase = 0, click_phase = 0;
+    float gain = 0.0f;
 
-        const uint32_t step = mute ? 0 : (uint32_t)((freq / sr) * (float)(1u << 24));
-        for (int i = 0; i < 256; ++i) {
-            const int idx = (s_phase >> 16) & (kLutSize - 1);
-            buf[i] = (int16_t)(s_sine[idx] * g);
-            s_phase += step;
+    while (true) {
+        if (s_flush) {
+            while (xStreamBufferReceive(s_speech, speech, sizeof(speech), 0) > 0) {}
+            s_flush = false;
+        }
+        const size_t got = xStreamBufferReceive(s_speech, speech, sizeof(speech), 0) / sizeof(int16_t);
+        s_speech_active = got > 0;
+
+        const bool audible = s_tone_on && s_tone_valid && !s_muted;
+        const float target = !audible ? 0.0f : (got > 0 ? kDuckedToneGain : kToneGain);
+        const float freq = s_freq;
+        const float volume = (float)(s_volume * s_volume) / (kMaxVolume * kMaxVolume);
+
+        for (int i = 0; i < kBlock; ++i) {
+            gain += (target - gain) * 0.01f; /* ~6 ms fade avoids pops */
+            float mix = osc(&tone_phase, freq) * gain;
+            if (i < (int)got) mix += speech[i];
+            if (s_click_left > 0) {
+                mix += osc(&click_phase, 1800.0f) * kClickGain;
+                s_click_left = s_click_left - 1;
+            }
+            mix *= volume;
+            if (mix > 32767.0f) mix = 32767.0f;
+            if (mix < -32768.0f) mix = -32768.0f;
+            out[i] = (int16_t)mix;
         }
         size_t written = 0;
-        i2s_channel_write(s_tx, buf, sizeof(buf), &written, portMAX_DELAY);
+        i2s_channel_write(s_tx, out, sizeof(out), &written, portMAX_DELAY);
     }
-    vTaskDelete(nullptr);
 }
 
 esp_err_t audio_init(void) {
     build_lut();
+    s_speech = xStreamBufferCreate(8192, 1);
+    if (!s_speech) return ESP_ERR_NO_MEM;
+
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true; // send silence when idle, else DMA repeats the last buffer forever
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx, nullptr));
+    chan_cfg.auto_clear = true;   // silence rather than a repeated buffer if we ever fall behind
+    chan_cfg.dma_desc_num = 4;    // short queue: interrupted speech stops within ~32 ms
+    chan_cfg.dma_frame_num = kBlock;
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, nullptr), TAG, "channel");
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(BOARD_I2S_SAMPLE_RATE),
@@ -76,45 +106,45 @@ esp_err_t audio_init(void) {
             .invert_flags = {false, false, false},
         },
     };
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_tx, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_enable(s_tx));
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "std mode");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "enable");
+    if (xTaskCreatePinnedToCore(audio_task, "audio", 4096, nullptr, 7, nullptr, 0) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(TAG, "MAX98357A I2S ready @ %d Hz", BOARD_I2S_SAMPLE_RATE);
     return ESP_OK;
 }
 
-void audio_start(void) {
-    if (s_running) return;
-    s_running = true;
-    xTaskCreate(audio_task, "audio_dds", 4096, nullptr, 5, &s_task);
-}
+void audio_start(void) { s_tone_on = true; }
+void audio_stop(void) { s_tone_on = false; }
+void audio_set_muted(bool muted) { s_muted = muted; }
 
-void audio_stop(void) {
-    s_running = false;
-    s_gain = 0;
-    vTaskDelay(pdMS_TO_TICKS(20));
-}
-
-void audio_set_muted(bool muted) {
-    s_muted = muted;
+int audio_change_volume(int delta) {
+    int v = s_volume + delta;
+    if (v < 0) v = 0;
+    if (v > kMaxVolume) v = kMaxVolume;
+    s_volume = v;
+    return v;
 }
 
 void audio_update_tone(float freq_hz, float pan, bool is_negative) {
-    (void)pan; // mono amp
+    (void)pan;
     (void)is_negative;
-    if (!std::isfinite(freq_hz) || freq_hz < 20.0f || freq_hz > 4000.0f) {
-        s_muted = true;
-        return;
-    }
-    s_freq = freq_hz;
-    s_muted = false;
+    const bool valid = std::isfinite(freq_hz) && freq_hz >= 20.0f && freq_hz <= 4000.0f;
+    if (valid) s_freq = freq_hz;
+    s_tone_valid = valid;
 }
 
 void audio_play_click(void) {
-    const float prev = s_freq;
-    s_freq = 1800.0f;
-    s_target_gain = 0.2f;
-    s_muted = false;
-    vTaskDelay(pdMS_TO_TICKS(25));
-    s_freq = prev;
-    s_target_gain = 0.3f;
+    if (!s_muted) s_click_left = kClickSamples;
+}
+
+void audio_write_speech(const int16_t *samples, size_t count) {
+    xStreamBufferSend(s_speech, samples, count * sizeof(int16_t), portMAX_DELAY);
+}
+
+void audio_flush_speech(void) { s_flush = true; }
+
+bool audio_speech_playing(void) {
+    return s_speech_active || xStreamBufferBytesAvailable(s_speech) > 0;
 }

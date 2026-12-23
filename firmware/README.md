@@ -12,11 +12,11 @@ This product is a **numerical** graphing calculator (like a classic TI-84 style 
 
 | Role | Part |
 |---|---|
-| MCU | ESP32-S3 (PSRAM recommended) |
+| MCU | ESP32-S3 board **with PSRAM** and 4 MB+ flash. Recommended: a DevKitC-1 style board marked **N16R8** |
 | Display | ST7789V 240×320 SPI TFT (landscape 320×240) |
 | Audio | MAX98357A I2S + 3W 8Ω mono speaker (amp VIN from the shield's 5V) |
-| TTS | DFRobot Gravity UART (primary) |
-| Input | Number pad matrix + optional Trace/Hear/Mute/Mode buttons |
+| Speech | Built in: PicoTTS (US English) on the ESP32-S3, through the same speaker |
+| Input | Wired 19-key USB number pad (TechGarden, with a 00 key) + USB-A female breakout board |
 | Power | Single-18650 "Battery Shield V3" (diymore): micro-USB charging, built-in 5V boost |
 
 Pin map: [`boards/board.h`](boards/board.h). If you wire something differently, change it there.
@@ -27,18 +27,24 @@ Every module's GND must connect to the same ground as the ESP32 and the battery 
 
 ### Power
 
+Make one shared 5V rail and one shared ground rail.
+
 | From | To |
 |---|---|
-| Shield 5V | ESP32 board **5V** (or VIN) pin |
-| Shield 5V | MAX98357A VIN |
+| Shield 5V | 5V rail |
+| 5V rail | ESP32 board **5V** (or VIN) pin |
+| 5V rail | MAX98357A VIN |
+| 5V rail | USB-A breakout VBUS (number pad's red wire) |
 | Shield GND | ESP32 GND, and the common ground for all modules |
-| ESP32 3V3 | Display VCC, Gravity TTS VCC |
+| ESP32 3V3 | Display VCC |
 | Shield 3V | Leave unconnected |
 
 - **Never put 5V on the ESP32 3V3 pin or any GPIO.** Do not join the shield's 3V output to the ESP32's 3V3 pin; that ties two regulators together.
-- Power the TTS module from 3V3 so its data pin cannot exceed what the ESP32 accepts.
-- **Use one 5V source at a time.** Disconnect the shield's 5V wire before plugging the ESP32 into a computer.
-- **Off switch:** the shield's slide switch is documented only as controlling the USB-A socket. With the switch off, measure the 5V pads. If they still read 5V, add a switch in the 5V wire or take power from the USB-A socket.
+- **Use one 5V source at a time.** Disconnect the shield's 5V wire from the rail before plugging the ESP32 into a computer. On most boards the computer then powers the rail through the ESP32's 5V pin.
+- **Do not plug the number pad into the shield's USB-A socket.** That socket supplies power only; the pad must
+  reach the ESP32's data pins through its own USB-A breakout.
+- **Off switch:** the shield's slide switch is documented only as controlling its USB-A socket. With the switch
+  off, measure the 5V pads. If they still read 5V, add a switch in the 5V wire.
 - **Battery polarity:** assume there is no reverse protection. Match + and - to the marks on the shield, and confirm with a meter at the holder contacts. A backwards cell can destroy the board and overheat. Use a protected cell from a known brand that fits the holder.
 - If there is no output after inserting a cell, plug in the micro-USB charger briefly to wake the protection circuit.
 
@@ -57,26 +63,17 @@ Every module's GND must connect to the same ground as the ESP32 and the battery 
 | MAX98357A DIN | 16 |
 | MAX98357A SD, GAIN | Leave unconnected on common breakout boards |
 | Speaker | Amp + and - only; **never** connect either speaker wire to GND |
-| Gravity TTS C/R, sometimes printed C/T (module RX) | 41 |
-| Gravity TTS D/T (module TX) | 42 |
-| Gravity TTS selector switch | Set to **UART** |
-| Keypad rows 1-4 | 1, 2, 3, 4 |
-| Keypad columns 1-4 | 5, 6, 7, 8 |
-| Trace button | 9 to GND |
-| Hear button | 15 to GND |
-| Mute button | 38 to GND |
-| Mode button | 39 to GND |
+| USB-A breakout D- (white wire) | 19 |
+| USB-A breakout D+ (green wire) | 20 |
 
-GPIO 43/44 are deliberately unused: they are the USB flashing and log port.
-At startup the log warns if the TTS module does not answer, which usually means the switch or the two data wires are wrong.
+Keep the two USB data wires short (under about 10 cm) and side by side. If the pad is not detected, check that D-
+and D+ are not swapped.
 
-### Cheaper TTS alternatives (documentation)
+GPIO 19/20 are also the board's own **USB** port, so leave that port empty. Flash and read logs through the other
+port, labelled **UART** or **COM** (GPIO 43/44).
 
-- XFS5152CE / SYN6288-class UART modules (lower cost; English often weaker)
-- DFPlayer Mini + pre-recorded clips (not true TTS)
-- On-device software TTS (CPU/RAM cost; usually worse quality)
-
-Firmware abstracts speech behind `speech_*` so backends can swap; Gravity is implemented first.
+Only if you use the optional Gravity module: C/R (sometimes C/T) to GPIO 41, D/T to GPIO 42, VCC to 3V3, switch
+set to UART.
 
 ## Build (ESP-IDF)
 
@@ -107,15 +104,54 @@ make -C firmware/host_tests test
 | `graph_engine` | window transforms + fixed-N curve sampling |
 | `sonification_math` | pitch/pan maps + critical points |
 | `display` | ST7789 via ESP-IDF `esp_lcd` (grid, Y1, cursor) |
-| `keypad` | Number-pad matrix scan + 2nd-layer remap |
-| `audio_i2s` | DDS sine → MAX98357A with NaN mute gate |
-| `speech` | Gravity UART + text sanitization |
-| `ui` | Graph / Equation / Trace / Window state machine |
+| `keypad` | USB number pad host + key decoding |
+| `audio_i2s` | Mixes speech, graph tone and clicks to the MAX98357A |
+| `speech` | Built-in PicoTTS or Gravity UART + text sanitization |
+| `ui` | Graph / Equation / Trace key commands, spoken feedback |
 
-## Keymap (v1 number pad)
+## Number pad commands
 
-Primary: digits; `A` Enter; `B` 2nd; `C` decimal; `D` backspace; `*` left; `#` right.
+**Num Lock is the "2nd" key.** Tap it, hear "Second", then press one more key. Nothing has to be held down.
+Every key press is spoken, and a new press interrupts the old speech.
 
-In equation mode with 2nd: insert `sin(x)` / `cos(x)` / `tan(x)` / operators (see `ui.cpp`).
+### Everywhere
 
-Discrete buttons (if wired): Trace, Hear Graph, Mute, Mode cycle.
+| Press | Does |
+|---|---|
+| 2nd, 1 | Trace: move along the graph with a tone |
+| 2nd, 2 | Hear graph: sweep left to right (any key stops it) |
+| 2nd, 3 | Mute or sound on |
+| 2nd, 0 | Switch degrees / radians |
+| 2nd, . | Read back the equation or the current point |
+| 2nd, + or - | Volume up or down |
+| 2nd, Enter | Next mode: graph, equation, trace |
+| 2nd, 2nd | Cancel |
+
+### Entering an equation
+
+| Press | Types |
+|---|---|
+| Digits, . + - * / | As printed |
+| **00** | **x** |
+| 2nd, 4 and 2nd, 6 | ( and ), matching the left and right arrows |
+| 2nd, 5 | x (same as 00; use it if a pad has no 00 key) |
+| 2nd, 7 / 8 / 9 | sin( / cos( / tan( |
+| 2nd, * | Power, ^ |
+| 2nd, / | Square root |
+| 2nd, 00 | pi |
+| Backspace | Delete the last item and say it |
+| 2nd, Backspace | Clear all |
+| Enter | Graph it |
+
+`2x` means 2 times x, and missing closing parentheses are added automatically.
+
+### Graph and trace
+
+| Press | Does |
+|---|---|
+| 4 / 6 (left and right arrows) | Move along the graph |
+| 7 (Home) / 1 (End) | Jump to the left / right edge |
+| 5 | Say the current point |
+| + / - | Zoom in / out |
+| Backspace | Standard window, -10 to 10 |
+| Enter | Edit the equation |

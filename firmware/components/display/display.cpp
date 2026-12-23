@@ -61,6 +61,13 @@ static void fb_line(int x0, int y0, int x1, int y1, uint16_t color) {
     }
 }
 
+/* Far-off-screen values (x^9, 1/x) would make fb_line walk billions of pixels. */
+static int clamp_y(float py) {
+    if (py < -2.0f * FB_H) return -2 * FB_H;
+    if (py > 3.0f * FB_H) return 3 * FB_H;
+    return (int)py;
+}
+
 static void fb_flush(void) {
     if (!s_panel || !s_fb) return;
     esp_lcd_panel_draw_bitmap(s_panel, 0, 0, FB_W, FB_H, s_fb);
@@ -171,8 +178,8 @@ void display_draw_graph(const graph_window_t *win,
     if (samples && sample_count > 1) {
         for (int i = 1; i < sample_count; ++i) {
             if (!samples[i - 1].valid || !samples[i].valid) continue;
-            fb_line((int)samples[i - 1].pixel_x, (int)samples[i - 1].pixel_y,
-                    (int)samples[i].pixel_x, (int)samples[i].pixel_y, pal.curve);
+            fb_line((int)samples[i - 1].pixel_x, clamp_y(samples[i - 1].pixel_y),
+                    (int)samples[i].pixel_x, clamp_y(samples[i].pixel_y), pal.curve);
         }
     }
 

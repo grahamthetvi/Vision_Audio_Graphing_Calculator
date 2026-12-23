@@ -1,126 +1,141 @@
+/*
+ * USB number pad on the ESP32-S3 native USB pins (GPIO19 D-, GPIO20 D+).
+ * USB callbacks only queue data; decoding happens in keypad_poll().
+ */
 #include "keypad.h"
-#include "../../boards/board.h"
 
-#include "driver/gpio.h"
+#include "esp_check.h"
 #include "esp_log.h"
-#include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
+#include "usb/hid_host.h"
+#include "usb/usb_host.h"
 
 #include <cstring>
 
 static const char *TAG = "keypad";
 
-static const gpio_num_t s_rows[BOARD_KP_ROWS] = BOARD_KP_ROW_PINS;
-static const gpio_num_t s_cols[BOARD_KP_COLS] = BOARD_KP_COL_PINS;
+typedef struct {
+    key_code_t link; /* KEY_CONNECTED, KEY_DISCONNECTED, or KEY_NONE for a report */
+    uint32_t ms;
+    uint8_t report[8];
+} raw_event_t;
 
-/* 4x4 layout matching common membrane pads */
-static const key_code_t s_map[4][4] = {
-    {KEY_1, KEY_2, KEY_3, KEY_A},
-    {KEY_4, KEY_5, KEY_6, KEY_B},
-    {KEY_7, KEY_8, KEY_9, KEY_C},
-    {KEY_STAR, KEY_0, KEY_HASH, KEY_D},
-};
+static QueueHandle_t s_raw = nullptr;
+static QueueHandle_t s_new_devices = nullptr;
+static numpad_decoder_t s_decoder;
 
-static bool s_prev[4][4] = {};
-static bool s_prev_trace = false, s_prev_hear = false, s_prev_mute = false, s_prev_mode = false;
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-esp_err_t keypad_init(void) {
-    for (int r = 0; r < BOARD_KP_ROWS; ++r) {
-        gpio_config_t cfg = {};
-        // Open-drain: idle rows float, so pressing two keys in a column can't short two outputs.
-        cfg.mode = GPIO_MODE_OUTPUT_OD;
-        cfg.pin_bit_mask = 1ULL << s_rows[r];
-        gpio_config(&cfg);
-        gpio_set_level(s_rows[r], 1);
+static void queue_link_event(key_code_t link) {
+    raw_event_t ev = {};
+    ev.link = link;
+    ev.ms = now_ms();
+    xQueueSend(s_raw, &ev, 0);
+}
+
+static void on_interface_event(hid_host_device_handle_t dev, const hid_host_interface_event_t event, void *arg) {
+    (void)arg;
+    if (event == HID_HOST_INTERFACE_EVENT_INPUT_REPORT) {
+        raw_event_t ev = {};
+        ev.ms = now_ms();
+        size_t len = 0;
+        if (hid_host_device_get_raw_input_report_data(dev, ev.report, sizeof(ev.report), &len) == ESP_OK
+            && len == sizeof(ev.report)) {
+            xQueueSend(s_raw, &ev, 0);
+        }
+    } else if (event == HID_HOST_INTERFACE_EVENT_DISCONNECTED) {
+        hid_host_device_close(dev);
+        queue_link_event(KEY_DISCONNECTED);
     }
-    for (int c = 0; c < BOARD_KP_COLS; ++c) {
-        gpio_config_t cfg = {};
-        cfg.mode = GPIO_MODE_INPUT;
-        cfg.pull_up_en = GPIO_PULLUP_ENABLE;
-        cfg.pin_bit_mask = 1ULL << s_cols[c];
-        gpio_config(&cfg);
-    }
+}
 
-    const gpio_num_t extras[] = {BOARD_BTN_TRACE, BOARD_BTN_HEAR, BOARD_BTN_MUTE, BOARD_BTN_MODE};
-    for (gpio_num_t p : extras) {
-        if (p == GPIO_NUM_NC) continue;
-        gpio_config_t cfg = {};
-        cfg.mode = GPIO_MODE_INPUT;
-        cfg.pull_up_en = GPIO_PULLUP_ENABLE;
-        cfg.pin_bit_mask = 1ULL << p;
-        gpio_config(&cfg);
+static void on_driver_event(hid_host_device_handle_t dev, const hid_host_driver_event_t event, void *arg) {
+    (void)arg;
+    if (event == HID_HOST_DRIVER_EVENT_CONNECTED) xQueueSend(s_new_devices, &dev, 0);
+}
+
+static esp_err_t open_keyboard(hid_host_device_handle_t dev) {
+    hid_host_dev_params_t params;
+    ESP_RETURN_ON_ERROR(hid_host_device_get_params(dev, &params), TAG, "params");
+    if (params.sub_class != HID_SUBCLASS_BOOT_INTERFACE || params.proto != HID_PROTOCOL_KEYBOARD) {
+        return ESP_OK; /* e.g. a media-key interface on the same pad */
     }
-    ESP_LOGI(TAG, "number-pad matrix ready");
+    hid_host_device_config_t cfg = {};
+    cfg.callback = on_interface_event;
+    ESP_RETURN_ON_ERROR(hid_host_device_open(dev, &cfg), TAG, "open");
+    ESP_RETURN_ON_ERROR(hid_class_request_set_protocol(dev, HID_REPORT_PROTOCOL_BOOT), TAG, "boot protocol");
+    /* The next two are optional features; some pads refuse them and still work. */
+    hid_class_request_set_idle(dev, 0, 0);
+    /* Keep the Num Lock light on: with it off, some pads wrap every digit in Num Lock presses. */
+    uint8_t num_lock_on = 0x01;
+    hid_class_request_set_report(dev, HID_REPORT_TYPE_OUTPUT, 0, &num_lock_on, 1);
+    ESP_RETURN_ON_ERROR(hid_host_device_start(dev), TAG, "start");
+    ESP_LOGI(TAG, "number pad connected");
+    queue_link_event(KEY_CONNECTED);
     return ESP_OK;
 }
 
-static bool edge_btn(gpio_num_t pin, bool *prev) {
-    if (pin == GPIO_NUM_NC) return false;
-    const bool now = gpio_get_level(pin) == 0;
-    const bool edge = now && !*prev;
-    *prev = now;
-    return edge;
+static void usb_events_task(void *arg) {
+    (void)arg;
+    while (true) {
+        uint32_t flags;
+        usb_host_lib_handle_events(portMAX_DELAY, &flags);
+        if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) usb_host_device_free_all();
+    }
 }
 
-bool keypad_poll(key_event_t *out) {
+static void open_devices_task(void *arg) {
+    (void)arg;
+    hid_host_device_handle_t dev;
+    while (true) {
+        if (xQueueReceive(s_new_devices, &dev, portMAX_DELAY) && open_keyboard(dev) != ESP_OK) {
+            ESP_LOGW(TAG, "could not start this USB device");
+        }
+    }
+}
+
+esp_err_t keypad_init(void) {
+    numpad_reset(&s_decoder);
+    s_raw = xQueueCreate(32, sizeof(raw_event_t));
+    s_new_devices = xQueueCreate(4, sizeof(hid_host_device_handle_t));
+    if (!s_raw || !s_new_devices) return ESP_ERR_NO_MEM;
+
+    usb_host_config_t host_cfg = {};
+    host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
+    ESP_RETURN_ON_ERROR(usb_host_install(&host_cfg), TAG, "usb host");
+    xTaskCreatePinnedToCore(usb_events_task, "usb_events", 4096, nullptr, 6, nullptr, 0);
+
+    hid_host_driver_config_t hid_cfg = {};
+    hid_cfg.create_background_task = true;
+    hid_cfg.task_priority = 6;
+    hid_cfg.stack_size = 4096;
+    hid_cfg.core_id = 0;
+    hid_cfg.callback = on_driver_event;
+    ESP_RETURN_ON_ERROR(hid_host_install(&hid_cfg), TAG, "hid host");
+    xTaskCreatePinnedToCore(open_devices_task, "usb_open", 4096, nullptr, 5, nullptr, 0);
+    ESP_LOGI(TAG, "waiting for USB number pad");
+    return ESP_OK;
+}
+
+bool keypad_poll(key_code_t *out) {
     if (!out) return false;
-    out->code = KEY_NONE;
-    out->pressed = false;
-
-    if (edge_btn(BOARD_BTN_TRACE, &s_prev_trace)) {
-        out->code = KEY_TRACE; out->pressed = true; return true;
-    }
-    if (edge_btn(BOARD_BTN_HEAR, &s_prev_hear)) {
-        out->code = KEY_HEAR; out->pressed = true; return true;
-    }
-    if (edge_btn(BOARD_BTN_MUTE, &s_prev_mute)) {
-        out->code = KEY_MUTE; out->pressed = true; return true;
-    }
-    if (edge_btn(BOARD_BTN_MODE, &s_prev_mode)) {
-        out->code = KEY_MODE; out->pressed = true; return true;
-    }
-
-    for (int r = 0; r < BOARD_KP_ROWS; ++r) {
-        gpio_set_level(s_rows[r], 0);
-        esp_rom_delay_us(5);
-        for (int c = 0; c < BOARD_KP_COLS; ++c) {
-            const bool now = gpio_get_level(s_cols[c]) == 0;
-            if (now && !s_prev[r][c]) {
-                s_prev[r][c] = now;
-                gpio_set_level(s_rows[r], 1);
-                out->code = s_map[r][c];
-                out->pressed = true;
-                return true;
-            }
-            s_prev[r][c] = now;
+    /* Drain queued reports before letting time release a lone 0, so a busy UI never splits "00". */
+    uint32_t t = now_ms();
+    raw_event_t ev;
+    while (s_decoder.count == 0 && xQueueReceive(s_raw, &ev, 0)) {
+        t = ev.ms;
+        if (ev.link != KEY_NONE) {
+            numpad_reset(&s_decoder);
+            *out = ev.link;
+            return true;
         }
-        gpio_set_level(s_rows[r], 1);
+        ESP_LOGD(TAG, "report %02x %02x %02x %02x", ev.report[0], ev.report[2], ev.report[3], ev.report[4]);
+        numpad_feed(&s_decoder, ev.report, sizeof(ev.report), ev.ms);
     }
-    return false;
-}
-
-key_code_t keypad_apply_second(key_code_t code, bool second_active) {
-    if (!second_active) {
-        /* Primary: A=enter, B=2nd, C=dot, D=backspace, *=left, #=right */
-        switch (code) {
-            case KEY_A: return KEY_ENTER;
-            case KEY_B: return KEY_2ND;
-            case KEY_C: return KEY_DOT;
-            case KEY_D: return KEY_BACKSPACE;
-            case KEY_STAR: return KEY_LEFT;
-            case KEY_HASH: return KEY_RIGHT;
-            default: return code;
-        }
-    }
-    /* 2nd layer overlays */
-    switch (code) {
-        case KEY_1: return KEY_TRACE;   /* placeholder: map digits to funcs in UI */
-        case KEY_2: return KEY_HEAR;
-        case KEY_3: return KEY_MUTE;
-        case KEY_A: return KEY_MODE;
-        case KEY_STAR: return KEY_UP;
-        case KEY_HASH: return KEY_DOWN;
-        default: return code;
-    }
+    if (s_decoder.count == 0) t = now_ms();
+    *out = numpad_next(&s_decoder, t);
+    return *out != KEY_NONE;
 }

@@ -22,10 +22,10 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "Policy: numerical only — no Computer Algebra System (CAS)");
 
     ESP_ERROR_CHECK(display_init());
-    ESP_ERROR_CHECK(keypad_init());
     ESP_ERROR_CHECK(audio_init());
     ESP_ERROR_CHECK(speech_init());
     ESP_ERROR_CHECK(ui_init());
+    ESP_ERROR_CHECK(keypad_init());
 
     xTaskCreate(ui_task, "ui", 8192, nullptr, 4, nullptr);
 }

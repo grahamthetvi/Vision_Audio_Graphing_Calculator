@@ -1,7 +1,10 @@
 #include "calc_engine.h"
+#include "equation_editor.h"
 #include "expr_adapter.h"
 #include "graph_engine.h"
+#include "numpad_decoder.h"
 #include "sonification_math.h"
+#include "speech_text.h"
 #include "stat_engine.h"
 
 #include <cmath>
@@ -33,7 +36,120 @@ static void expect_close(double a, double b, double tol, const char *msg) {
     }
 }
 
+static void press(numpad_decoder_t *d, uint8_t usage, uint32_t ms) {
+    const uint8_t down[8] = {0, 0, usage, 0, 0, 0, 0, 0};
+    const uint8_t up[8] = {};
+    numpad_feed(d, down, 8, ms);
+    numpad_feed(d, up, 8, ms + 8);
+}
+
+static void test_numpad(void) {
+    numpad_decoder_t d;
+    numpad_reset(&d);
+
+    /* Every key on the pad, using standard USB keypad codes */
+    const struct { uint8_t usage; key_code_t key; } keys[] = {
+        {0x53, KEY_2ND}, {0x54, KEY_DIVIDE}, {0x55, KEY_MULTIPLY}, {0x2A, KEY_BACKSPACE},
+        {0x5F, KEY_7}, {0x60, KEY_8}, {0x61, KEY_9}, {0x56, KEY_MINUS},
+        {0x5C, KEY_4}, {0x5D, KEY_5}, {0x5E, KEY_6}, {0x57, KEY_PLUS},
+        {0x59, KEY_1}, {0x5A, KEY_2}, {0x5B, KEY_3}, {0x58, KEY_ENTER},
+        {0xB0, KEY_00}, {0x63, KEY_DOT},
+    };
+    bool all = true;
+    uint32_t t = 1000;
+    for (const auto &k : keys) {
+        press(&d, k.usage, t);
+        all = all && numpad_next(&d, t + 8) == k.key && numpad_next(&d, t + 8) == KEY_NONE;
+        t += 200;
+    }
+    expect_true(all, "numpad: every key maps once");
+
+    press(&d, 0x62, 5000);
+    expect_true(numpad_next(&d, 5030) == KEY_NONE, "numpad: single 0 waits briefly");
+    expect_true(numpad_next(&d, 5061) == KEY_0, "numpad: single 0 arrives");
+
+    press(&d, 0x62, 6000);
+    press(&d, 0x62, 6020);
+    expect_true(numpad_next(&d, 6030) == KEY_00 && numpad_next(&d, 6200) == KEY_NONE, "numpad: fast 0 0 is the 00 key");
+
+    press(&d, 0x62, 7000);
+    press(&d, 0x62, 7150);
+    expect_true(numpad_next(&d, 7300) == KEY_0 && numpad_next(&d, 7300) == KEY_0, "numpad: 0 typed twice by hand is 0 0");
+
+    press(&d, 0x62, 8000);
+    press(&d, 0x59, 8030);
+    expect_true(numpad_next(&d, 8040) == KEY_0 && numpad_next(&d, 8040) == KEY_1, "numpad: 0 then 1 keeps order");
+
+    const uint8_t held[8] = {0, 0, 0x5D, 0, 0, 0, 0, 0};
+    const uint8_t two[8] = {0, 0, 0x5D, 0x5E, 0, 0, 0, 0};
+    numpad_feed(&d, held, 8, 9000);
+    numpad_feed(&d, held, 8, 9010);
+    numpad_feed(&d, two, 8, 9020);
+    expect_true(numpad_next(&d, 9030) == KEY_5 && numpad_next(&d, 9030) == KEY_6 && numpad_next(&d, 9030) == KEY_NONE,
+                "numpad: held key does not repeat");
+}
+
+static void expect_final(const char *typed, const char *want) {
+    char out[128];
+    expect_true(eq_finalize(typed, out, sizeof(out)) && std::strcmp(out, want) == 0, typed);
+}
+
+static void test_equation_editor(void) {
+    expect_final("2x", "2*x");
+    expect_final("2x^2-3x+1.5", "2*x^2-3*x+1.5");
+    expect_final("3sin(2x", "3*sin(2*x)");
+    expect_final("(x+1)(x-1)", "(x+1)*(x-1)");
+    expect_final("xsin(x)", "x*sin(x)");
+    expect_final("2pix", "2*pi*x");
+    expect_final("sqrt(x)2", "sqrt(x)*2");
+    expect_final("cos(sin(x", "cos(sin(x))");
+    expect_final("10.25+x", "10.25+x");
+
+    char out[8];
+    expect_true(!eq_finalize("2x2x2x2x", out, sizeof(out)), "eq: overflow refused");
+
+    char e[16] = "";
+    char gone[8];
+    eq_append(e, sizeof(e), "2");
+    eq_append(e, sizeof(e), "sin(");
+    expect_true(eq_backspace(e, gone, sizeof(gone)) && std::strcmp(gone, "sin(") == 0 && std::strcmp(e, "2") == 0,
+                "eq: backspace removes whole function");
+    expect_true(!eq_append(e, sizeof(e), "123456789012345"), "eq: full buffer refused");
+
+    expect_close(expr_eval_string("-x^2", 3, ANGLE_RAD), -9, 1e-12, "-x^2 at 3 is -9");
+    expect_close(expr_eval_string("2^3^2", 0, ANGLE_RAD), 512, 1e-9, "2^3^2 is 512");
+}
+
+static void expect_spoken(const char *in, const char *want) {
+    char out[256], squeezed[256];
+    speech_prepare_text(in, out, sizeof(out));
+    size_t n = 0;
+    for (const char *p = out; *p; ++p) {
+        if (*p == ' ' && (n == 0 || squeezed[n - 1] == ' ')) continue;
+        squeezed[n++] = *p;
+    }
+    while (n && squeezed[n - 1] == ' ') --n;
+    squeezed[n] = '\0';
+    if (std::strcmp(squeezed, want) != 0) std::printf("  spoken: \"%s\"\n", squeezed);
+    expect_true(std::strcmp(squeezed, want) == 0, in);
+}
+
+static void test_speech_text(void) {
+    expect_spoken("sin(x)", "sine open paren x close paren");
+    expect_spoken("(x)-3", "open paren x close paren minus 3");
+    expect_spoken("X equals -3.5", "X equals negative 3.5");
+    expect_spoken("3sin(2pix)", "3 sine open paren 2 pi x close paren");
+    expect_spoken("xsqrt(x)", "x square root open paren x close paren");
+    expect_spoken("Deleted pi", "Deleted pi");
+    expect_spoken("2x-3", "2 x minus 3");
+    expect_spoken("2*x^2", "2 times x to the power of 2");
+}
+
 int main() {
+    test_numpad();
+    test_equation_editor();
+    test_speech_text();
+
     std::printf("=== Vision Audio Graphs host golden tests (NO CAS) ===\n");
 
     // StatEngine

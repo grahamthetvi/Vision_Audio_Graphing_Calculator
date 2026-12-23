@@ -1,5 +1,25 @@
 # ESP32-S3 talking / audio graphing calculator firmware defaults
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+# Fits every board with 4 MB of flash or more
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_FREERTOS_HZ=1000
+
+# Built-in speech: US English voice, full CPU speed, speed-optimized build
+CONFIG_PICOTTS_LANGUAGE_EN_US=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# PSRAM for speech. Octal suits modules ending R8 (N8R8, N16R8).
+# For modules ending R2 (N8R2), build with sdkconfig.quad_psram too; see README.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# The native USB pins belong to the number pad, so log only on UART0
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

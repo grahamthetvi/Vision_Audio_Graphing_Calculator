@@ -1,0 +1,12 @@
+menu "Speech output"
+    choice SPEECH_BACKEND
+        prompt "Where speech comes from"
+        default SPEECH_BACKEND_PICO
+
+        config SPEECH_BACKEND_PICO
+            bool "Built in (PicoTTS on the ESP32-S3, needs 2 MB+ PSRAM)"
+
+        config SPEECH_BACKEND_GRAVITY
+            bool "DFRobot Gravity module (DFR0760) over UART"
+    endchoice
+endmenu
